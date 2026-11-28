@@ -111,3 +111,11 @@ The tray icon needs `python-gobject` and `libayatana-appindicator`. It starts at
 ## License
 
 See `LICENSE`.
+
+## One model at a time
+Every model here needs the whole machine's memory, so the watchdog never starts the default model while another one is running or still loading, and it never drops a model you chose just because it is slow to start:
+- A model another program starts (for example Halogen, started by its own service at boot) is recognized by its address answering or by its start program running. If it answers, the watchdog remembers it as your choice; if it is still loading, the watchdog waits.
+- A chosen model that does not answer within 30 minutes (`UBER_WATCH_CHOSEN_GRACE`, seconds) is forgotten and the default is used again.
+- If the default cannot load because other programs hold the graphics memory, it waits 30 minutes, then 1 h, 2 h and 4 h between tries (not every few minutes), and shows one desktop notice.
+- Why: after a reboot the watchdog once dropped Halogen (still loading) as "not running" and tried to load Inkling every few minutes for 13 hours; each try starved Halogen of memory until it stopped.
+`bash tests/test-watchdog.sh` checks this without a model or a GPU.

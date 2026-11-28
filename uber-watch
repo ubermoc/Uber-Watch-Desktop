@@ -37,7 +37,7 @@ follow_active() {
   [ -s "$ACTIVE" ] || { ACTIVE_KIND=strata; return 0; }   # no choice on file (a failed switch removes it): back to the default
   local kind p u m
   kind=$(jq -r '.kind // ""' "$ACTIVE" 2>/dev/null)
-  if [ "$kind" = command ]; then ACTIVE_KIND=command; return 0; fi   # a model Strata does not start: not this script's job
+  if [ "$kind" = command ]; then ACTIVE_KIND=command; chosen_check; return 0; fi   # a model Strata does not start: not this script's job (but it is given time to load)
   ACTIVE_KIND=strata
   p=$(jq -r '.preset // ""' "$ACTIVE" 2>/dev/null); u=$(jq -r '.url // ""' "$ACTIVE" 2>/dev/null); m=$(jq -r '.model // ""' "$ACTIVE" 2>/dev/null)
   [ -n "$p" ] && PRESET="$p"; [ -n "$u" ] && URL="$u"; [ -n "$m" ] && MODEL="$m"
@@ -142,22 +142,55 @@ watch_units() {
   done
 }
 
+# ---- one model at a time ------------------------------------------------------------------------------------------------------
+# Every model here needs the whole machine's memory. Starting the default one while another is running, or still loading (for example one the
+# system started at boot), cannot work, and it starves the one that is running: that is how Halogen was knocked over after a reboot.
+MODELS_D="${UBER_WATCH_MODELS_D:-$HOME/.config/uber-watch/models.d}"
+CHOSEN_GRACE="${UBER_WATCH_CHOSEN_GRACE:-1800}"     # seconds a chosen model may take to start answering before the default is used again
+now_s() { echo "${WATCHDOG_NOW:-$(date +%s)}"; }
+
+other_model() {   # prints "<id> answering" or "<id> loading" for a model (other than the default Strata one) that is up or starting; 1 when none
+  local f id url start proc
+  for f in "$MODELS_D"/*.json; do
+    [ -e "$f" ] || continue
+    id=$(jq -r '.id // ""' "$f" 2>/dev/null); url=$(jq -r '.ready_url // ""' "$f" 2>/dev/null); start=$(jq -r '.start[0] // ""' "$f" 2>/dev/null)
+    if [ -n "$url" ] && curl -fsS -m 4 -o /dev/null "$url" 2>/dev/null; then echo "$id answering"; return 0; fi
+    proc=$(basename "$start" 2>/dev/null)
+    if [ -n "$proc" ] && pgrep -f -- "$proc" >/dev/null 2>&1; then echo "$id loading"; return 0; fi
+  done
+  return 1
+}
+
+down_since=0
+chosen_check() {  # the chosen non-Strata model: when it has not answered for CHOSEN_GRACE seconds, forget the choice (the default is used again)
+  local id url now; now=$(now_s)
+  id=$(jq -r '.id // ""' "$ACTIVE" 2>/dev/null); url=$(jq -r '.ready_url // ""' "$ACTIVE" 2>/dev/null)
+  if { [ -n "$url" ] && curl -fsS -m 5 -o /dev/null "$url" 2>/dev/null; } || other_model | grep -q "^$id "; then down_since=0; return 0; fi
+  [ "$down_since" = 0 ] && { down_since=$now; log "the chosen model ($id) is not answering yet: waiting up to $((CHOSEN_GRACE / 60)) min for it"; }
+  if [ $((now - down_since)) -ge "$CHOSEN_GRACE" ]; then
+    log "the chosen model ($id) has not answered for $((CHOSEN_GRACE / 60)) min: going back to the default ($PRESET)"
+    rm -f "$ACTIVE"; ACTIVE_KIND=strata; down_since=0
+  fi
+}
+
+MEMFAIL=0; NEXT_TRY=0
+backoff_wait() {  # seconds to wait after the nth failure to load for lack of memory: 30 min, 1 h, 2 h, then 4 h
+  local n=$1 w=1800
+  while [ "$n" -gt 1 ]; do w=$((w * 2)); n=$((n - 1)); [ "$w" -ge 14400 ] && { echo 14400; return; }; done
+  echo "$w"
+}
+memory_failed() { tail -n 60 "$LOG" | grep -q -E "of the card is free|out of memory|refusing to pin"; }
+
 # (for the offline test: load the functions above and stop before the loop)
 if [ "${WATCHDOG_SOURCE_ONLY:-}" = 1 ]; then return 0; fi
 
 fails=0
+other_logged=""
 restarts=()
 last_check=$(date '+%F %T')
 log "watchdog started (preset $PRESET, $URL)"
-# a model Strata does not start (for example a video tool) is a use for one stretch: after a reboot or a crash of it, go back
-# to the default model, so forget the choice when that model is not running now
-if [ -s "$ACTIVE" ] && [ "$(jq -r '.kind // ""' "$ACTIVE" 2>/dev/null)" = command ]; then
-  ru=$(jq -r '.ready_url // ""' "$ACTIVE" 2>/dev/null); ap=$(jq -r '.pid // 0' "$ACTIVE" 2>/dev/null)
-  if { [ -n "$ru" ] && ! curl -fsS -m 5 -o /dev/null "$ru" 2>/dev/null; } || { [ -z "$ru" ] && [ ! -d "/proc/$ap" ]; }; then
-    log "the chosen model ($(jq -r '.id' "$ACTIVE")) is not running: going back to the default ($PRESET)"
-    rm -f "$ACTIVE"
-  fi
-fi
+# a model Strata does not start (for example a video tool) is a use for one stretch: when it has not come up within CHOSEN_GRACE the default is used
+# again (see chosen_check). The choice is not dropped at once: a model the system starts at boot takes minutes to answer.
 # after a reboot, a logout or a restart of this service: continue what was cut off (up to 6 hours back)
 if [ -e "$PAUSED" ]; then log "paused (paused file): staying idle until resumed"; elif healthy; then resume_interrupted $(( $(date +%s) - 21600 )) "$NO_RESUME_BOOT"; fi
 for u in $WATCHED_UNITS; do unit_seen[$u]=$(unit_stamp "$u"); done
@@ -199,7 +232,17 @@ while true; do
     ok=0
   fi
 
-  if [ "$ok" = 1 ]; then fails=0; continue; fi
+  if [ "$ok" = 1 ]; then fails=0; MEMFAIL=0; continue; fi
+
+  # another model is up or still loading: it is not this script's to replace, and starting the default beside it only starves it
+  if oth=$(other_model); then
+    oid=${oth% *}; ost=${oth#* }
+    [ "$other_logged" = "$oth" ] || log "another model ($oid) is $ost: not starting $PRESET beside it"
+    other_logged="$oth"
+    if [ "$ost" = answering ]; then "$HOME/.local/bin/uber-watch-switch" switch "$oid" >>"$LOG" 2>&1 || true; fi    # remember it as the chosen one
+    fails=0; continue
+  fi
+  other_logged=""
 
   fails=$((fails + 1))
   log "check failed ($fails of $FAILS_NEEDED)"
@@ -207,6 +250,9 @@ while true; do
   if [ "$fails" -lt "$FAILS_NEEDED" ] && [ "$reset_seen" = 0 ]; then continue; fi
   # a model still loading is given its LOAD_GRACE, reset or not
   if loading_now; then log "a model is still loading: waiting"; fails=0; continue; fi
+
+  # not enough memory the last times: wait longer each time instead of trying every few minutes
+  if [ "$now" -lt "$NEXT_TRY" ]; then fails=0; continue; fi
 
   # limit restarts to MAX_RESTARTS per hour
   recent=()
@@ -226,8 +272,14 @@ while true; do
   last_check=$(date '+%F %T')
   if healthy; then
     log "model is back"
+    MEMFAIL=0
     resume_interrupted $((now - RESUME_WINDOW))
   else
     log "model is still not answering after the restart"
+    if memory_failed; then
+      MEMFAIL=$((MEMFAIL + 1)); w=$(backoff_wait "$MEMFAIL"); NEXT_TRY=$((now + w))
+      log "it could not load for lack of free graphics memory (other programs hold it): next try in $((w / 60)) min"
+      [ "$MEMFAIL" = 1 ] && command -v notify-send >/dev/null && timeout 5 notify-send "Uber Watch" "The model cannot load: other programs hold the graphics memory. It tries again later." 2>/dev/null
+    fi
   fi
 done
