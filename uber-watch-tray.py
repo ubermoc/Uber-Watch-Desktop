@@ -444,26 +444,11 @@ class Tray:
         self.run_async(work)
 
     def reload(self):
-        st = load_state()
-        preset = st.get("last_preset") or service_preset()
-        if not preset:
-            say("No earlier model to reload.")
-            return
-
         def work():
-            say(f"Loading {preset}. This can take a few minutes.")
-            r = subprocess.run(["timeout", "600", STRATA, "launch", "--preset", preset, "--tune", "skip", "--no-tui", "--yes"],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                say(f"Loading {preset} failed (exit {r.returncode}). Watchdog left as it is.")
-                return
-            if load_state().get("paused_by_unload"):
-                set_paused(False)
-                sc("start", UNIT)
-                save_state(paused_by_unload=False)
-                say(f"{preset} is loaded. Watchdog is watching again.")
-            else:
-                say(f"{preset} is loaded.")
+            say("Loading the last model. This can take a few minutes.")
+            # the one chooser: it stops whatever is loaded first (nothing is started on top of another model) and resumes the watchdog if Unload paused it
+            r = subprocess.run([SWITCH, "reload"], capture_output=True, text=True)
+            say("The last model is loaded." if r.returncode == 0 else "Reload failed: " + (r.stderr.strip() or f"exit {r.returncode}")[:120])
         self.run_async(work)
 
 

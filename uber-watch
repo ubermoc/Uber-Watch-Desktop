@@ -165,7 +165,7 @@ down_since=0
 chosen_check() {  # the chosen non-Strata model: when it has not answered for CHOSEN_GRACE seconds, forget the choice (the default is used again)
   local id url now; now=$(now_s)
   id=$(jq -r '.id // ""' "$ACTIVE" 2>/dev/null); url=$(jq -r '.ready_url // ""' "$ACTIVE" 2>/dev/null)
-  if { [ -n "$url" ] && curl -fsS -m 5 -o /dev/null "$url" 2>/dev/null; } || other_model | grep -q "^$id "; then down_since=0; return 0; fi
+  if { [ -n "$url" ] && curl -fsS -m 5 -o /dev/null "$url" 2>/dev/null; } || other_model | grep -q "^${id#cmd:} "; then down_since=0; return 0; fi
   [ "$down_since" = 0 ] && { down_since=$now; log "the chosen model ($id) is not answering yet: waiting up to $((CHOSEN_GRACE / 60)) min for it"; }
   if [ $((now - down_since)) -ge "$CHOSEN_GRACE" ]; then
     log "the chosen model ($id) has not answered for $((CHOSEN_GRACE / 60)) min: going back to the default ($PRESET)"

@@ -4,6 +4,7 @@
   uber-watch-switch list [--json]      the models (Strata presets + your own entries), and which is loaded
   uber-watch-switch status [--json]    what is loaded now, and the progress of a switch
   uber-watch-switch switch <id>        stop the loaded model, then load <id> (id as shown by `list`)
+  uber-watch-switch reload             load the model that was loaded last (stops whatever is loaded first; resumes the watchdog if Unload paused it)
   uber-watch-switch stop               stop the loaded model (the watchdog is paused, like the tray's Unload)
   uber-watch-switch agents [--json]    how many agent sessions use the model now (they lose it when it is switched away)
 
@@ -542,6 +543,33 @@ def view():
     return {"current": cur, "switch": switch_info(), "models": all_models(), "agents": agent_count()}
 
 
+def default_preset():
+    """The Strata preset the watchdog keeps up (its service settings)."""
+    out = subprocess.run(["systemctl", "--user", "show", "strata-watchdog.service", "-p", "Environment"], capture_output=True, text=True).stdout
+    for part in out.replace("Environment=", "").split():
+        if part.startswith("STRATA_PRESET="):
+            return part.split("=", 1)[1]
+    return ""
+
+
+def reload_target(st, default=""):
+    """What Reload loads: the model that was loaded last (of any kind), else the last Strata preset, else the watchdog's own preset."""
+    if st.get("last_model"):
+        return st["last_model"]
+    p = st.get("last_preset") or default
+    return "strata:" + p if p else ""
+
+
+def do_reload():
+    """Reload through the one chooser: whatever is loaded is stopped first, so the model that was loaded last comes back and nothing
+    is started on top of another model; the watchdog is resumed if Unload had paused it."""
+    t = reload_target(read_json(TRAY_STATE, {}), default_preset())
+    if not t:
+        print("No earlier model to reload.", file=sys.stderr)
+        return 2
+    return do_switch(t)
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "list"
     js = "--json" in argv
@@ -567,6 +595,8 @@ def main(argv):
         return 0
     if cmd == "switch" and len(argv) > 2:
         return do_switch(argv[2])
+    if cmd == "reload":
+        return do_reload()
     if cmd == "stop":
         return do_stop()
     if cmd == "agents":
