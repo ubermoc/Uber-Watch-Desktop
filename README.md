@@ -119,3 +119,10 @@ Every model here needs the whole machine's memory, so the watchdog never starts 
 - If the default cannot load because other programs hold the graphics memory, it waits 30 minutes, then 1 h, 2 h and 4 h between tries (not every few minutes), and shows one desktop notice.
 - Why: after a reboot the watchdog once dropped Halogen (still loading) as "not running" and tried to load Inkling every few minutes for 13 hours; each try starved Halogen of memory until it stopped.
 `bash tests/test-watchdog.sh` checks this without a model or a GPU.
+
+## Who starts and stops what (one owner per model)
+- **The chooser** is the model switcher (`uber-watch-switch`): the tray, the Halogen desktop launcher, the harness and the game-mode panel all go through it, and it records the choice in `~/.local/state/strata/active-model`.
+- **Halogen** is owned by its systemd service `halogen.service`: it starts at login and restarts itself (20 s later, at most 5 times an hour) if it dies, but only while Halogen is the chosen model (`should-run-halogen.sh` checks the choice and any switch in progress). `halogen-guard` restarts Halogen through that service if its API stalls after it had answered once (a model still loading is left alone), and the switcher's model entry starts and stops it through the service too. Nothing else starts the container.
+- **Inkling** (Strata) is owned by Strata and the watchdog (`uber-watch`, run as `strata-watchdog.service`), which yields to any other model that is up or loading.
+- Not covered: the Strata app itself (its window can load a model on its own). The watchdog tolerates that but does not know the choice changed.
+`bash tests/test-watchdog.sh` (here) and `bash tests/test-halogen.sh` (in `Local AI/Halogen/`) check this offline.
