@@ -34,7 +34,7 @@ ACTIVE="$HOME/.local/state/strata/active-model"
 SWITCHING="$HOME/.local/state/strata/switching"
 ACTIVE_KIND=strata
 follow_active() {
-  [ -s "$ACTIVE" ] || return 0
+  [ -s "$ACTIVE" ] || { ACTIVE_KIND=strata; return 0; }   # no choice on file (a failed switch removes it): back to the default
   local kind p u m
   kind=$(jq -r '.kind // ""' "$ACTIVE" 2>/dev/null)
   if [ "$kind" = command ]; then ACTIVE_KIND=command; return 0; fi   # a model Strata does not start: not this script's job
@@ -162,8 +162,21 @@ fi
 if [ -e "$PAUSED" ]; then log "paused (paused file): staying idle until resumed"; elif healthy; then resume_interrupted $(( $(date +%s) - 21600 )) "$NO_RESUME_BOOT"; fi
 for u in $WATCHED_UNITS; do unit_seen[$u]=$(unit_stamp "$u"); done
 
+# a load in progress: a Strata engine process younger than LOAD_GRACE (a reset seen while it loads is no reason to kill it)
+loading_now() {
+  local pid age
+  for pid in $(pgrep -f 'components/.*(engine|shapes)/[^ ]*/strata[a-z0-9-]* --serve' 2>/dev/null); do
+    age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
+    [ -n "$age" ] && [ "$age" -lt "$LOAD_GRACE" ] && return 0
+  done
+  return 1
+}
+
 while true; do
   sleep "$INTERVAL"
+  # the window of kernel log this pass looks at; moved on every pass, also the skipped ones, so a reset from hours ago
+  # (while paused, during a switch or while another model was chosen) is never taken for a new one
+  since_check="$last_check"; last_check=$(date '+%F %T')
   if [ -e "$PAUSED" ]; then fails=0; continue; fi   # paused: check nothing, load nothing
   if [ -e "$SWITCHING" ] && [ $(( $(date +%s) - $(stat -c %Y "$SWITCHING") )) -lt 2400 ]; then fails=0; continue; fi  # a model switch is running
   follow_active
@@ -173,11 +186,10 @@ while true; do
 
   # a GPU reset in the kernel log since the last pass triggers a deeper check
   reset_seen=0
-  if journalctl -k --no-pager --since "$last_check" 2>/dev/null | grep -qiE 'amdgpu.*(GPU reset begin|GPU reset\([0-9]+\) (succeeded|failed)|ring .* timeout)'; then
+  if journalctl -k --no-pager --since "$since_check" 2>/dev/null | grep -qiE 'amdgpu.*(GPU reset begin|GPU reset\([0-9]+\) (succeeded|failed)|ring .* timeout)'; then
     reset_seen=1
     log "kernel reported a GPU reset"
   fi
-  last_check=$(date '+%F %T')
 
   ok=1
   if ! healthy; then
@@ -193,6 +205,8 @@ while true; do
   log "check failed ($fails of $FAILS_NEEDED)"
   # after a reset, do not wait for three failures
   if [ "$fails" -lt "$FAILS_NEEDED" ] && [ "$reset_seen" = 0 ]; then continue; fi
+  # a model still loading is given its LOAD_GRACE, reset or not
+  if loading_now; then log "a model is still loading: waiting"; fails=0; continue; fi
 
   # limit restarts to MAX_RESTARTS per hour
   recent=()

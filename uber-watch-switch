@@ -332,6 +332,29 @@ def stop_current(prog):
         raise RuntimeError("The old model would not stop.")
 
 
+# lines that say why a start failed, most telling first (the last line of the log is often only "exited")
+REASONS = [
+    (r"refusing to pin.*?(\d+(?:\.\d+)?) GiB short", "Not enough free memory: {0} GiB short. Close the game or other large programs, then load it again."),
+    (r"only ([\d.]+) GiB of the card is free", "Not enough free graphics memory (only {0} GiB free). Close the game or other large programs, then load it again."),
+    (r"(?:out of memory|OOM)", "Out of memory. Close the game or other large programs, then load it again."),
+    (r"GTT is in use and no process holds the GPU", "Graphics memory from an earlier crash was not given back; a reboot frees it."),
+]
+
+
+def failure_reason(path):
+    """The plainest reason a start failed, from its log; the last line when nothing known is found."""
+    try:
+        with open(path, errors="replace") as f:
+            text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", f.read()[-20000:])
+    except OSError:
+        return ""
+    for pat, msg in REASONS:
+        found = list(re.finditer(pat, text, re.I))
+        if found:   # the last one: the log can hold earlier starts
+            return msg.format(*found[-1].groups())
+    return tail_line(path)
+
+
 def tail_line(path):
     try:
         with open(path, "rb") as f:
@@ -357,7 +380,7 @@ def load_strata(m, prog):
         prog.set(message=f"Loading {m['preset']} ({int(time.time() - start)} s)" + (f": {line}" if line else ""))
         time.sleep(3)
     if proc.returncode != 0:
-        raise RuntimeError(f"Loading failed (exit {proc.returncode}): {tail_line(LOAD_LOG)}")
+        raise RuntimeError(f"Loading failed (exit {proc.returncode}): {failure_reason(LOAD_LOG)}")
     preset, url = strata_status()
     if preset != m["preset"] or not url:
         raise RuntimeError("Strata reports a different model than the one asked for.")
@@ -395,7 +418,7 @@ def load_command(m, prog):
     start = time.time()
     while True:
         if proc.poll() not in (None, 0):
-            raise RuntimeError(f"Start failed (exit {proc.returncode}): {tail_line(LOAD_LOG)}")
+            raise RuntimeError(f"Start failed (exit {proc.returncode}): {failure_reason(LOAD_LOG)}")
         if m.get("ready_url"):
             if url_answers(m["ready_url"]):
                 break
